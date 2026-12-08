@@ -5,6 +5,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Vers
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-08
+
+Werk bij tussen twee rondes, op een moment waarop geen ronde loopt. De state verandert niet: een state van 0.3.0 werkt zonder migratie.
+
+### Fixed
+- Een ronde die stierf tussen het vastleggen van de regels en het wissen van de intentie, kon regels laten wegvallen. Wie daarna het advies uit de melding volgde (afschrift verwijderen, intentie wissen), zag die regels niet opnieuw geboekt: de state kende ze al. Beide stappen gaan nu samen in één transactie (`State.markeer_en_wis`); mislukt er een, ook bij de commit zelf, dan ligt geen van beide vast. De melding bij een open intentie noemt nu de regels die sinds het begin van die schrijfactie al vastliggen, met hun afschrift-ID (`State.verwerkt_sinds`). Is dat het afschrift met de genoemde referentie, verwijder het dan niet en wis alleen de intentie. De rest van die melding raadt dan alleen aan een ander afschrift met die referentie te verwijderen; zonder zulke regels blijft de melding zoals in 0.3.0. De voorzin volgt het aantal (`staat 1 regel vast`, `staan N regels vast`); staan er regels onder meer afschriften, dan zegt de melding dat geen van die afschriften met de genoemde referentie weg mag. De foutentabel in de README zegt hetzelfde. Tests erbij.
+- Een leeg object, een lege tekst of een te korte lijst van de synchronisatie-API en een leeg object bij de mutaties van een kleine rekening (`mutaties_klein`) telden als een (gedeeltelijk) lege rekening. Een schrijvende `--aansluiten` of de PayPal-ronde kon de regels die er al stonden daardoor dubbel boeken. Zo'n antwoord is nu een fout en er wordt niets geschreven. Alleen een antwoord zonder inhoud (`None`) geldt nog als lege lijst bij het ophalen van de ID's en bij `mutaties_klein`; een leeg object of een lege tekst niet. Bij het ophalen van de mutaties zelf moet Moneybird precies de gevraagde mutaties teruggeven: evenveel als gevraagd en elk gevraagd ID erbij, ook als het er één dubbel in plaats van een gevraagde geeft. Zo niet, dan stopt de ronde met `Moneybird gaf N van de M gevraagde mutaties terug` en de eerste tien ontbrekende ID's. De melding bij een onverwacht antwoord op de mutaties van een kleine rekening noemt het type en hooguit de eerste 200 tekens van het antwoord. De foutentabel in de README noemt beide meldingen. Tests erbij.
+- Een open record dat weer te boeken was, ging uit de state vóór de schrijfactie. Mislukte die op de laatste dag in het venster, dan verdween het record zonder melding. Het blijft nu staan tot het geboekt is; de volgende ronde ruimt het daarna op (`State.vergeet_geboekte_open`). Mislukt het schrijven en valt het record daarna buiten het venster, dan telt het weer als niet te boeken. Een open record dat zonder fout en zonder te boeken regel terugkomt (een refund die een PayPal-betaling bleek), gaat zoals voorheen meteen uit de state. Tests erbij.
+
 ## [0.3.0] - 2026-11-24
 
 Werk bij tussen twee rondes, op een moment waarop geen ronde loopt. Vanaf 0.3.0 werkt de lock met `flock` en blijft de lockfile staan; verwijder hem niet.

@@ -182,19 +182,27 @@ def _met_open_uit_state(fouten: list, state: State, gezien_in_venster: set) -> l
     ]
 
 
-def _ruim_open_op(fouten: list, state: State, gezien_in_venster: set, dry_run: bool) -> list:
+def _ruim_open_op(fouten: list, state: State, gezien_in_venster: set, dry_run: bool,
+                  te_boeken: set) -> list:
     """Bewaart de nieuwe open records en voegt de oude van buiten het venster toe.
 
-    Een open record dat in het venster zonder fout terugkomt (bijvoorbeeld een refund die
-    een PayPal-betaling bleek), is weer in orde: dat gaat uit de state. Bij een dry run
-    wordt niets geschreven; zo'n record telt dan alleen niet mee.
+    Eerst gaan de open records weg die inmiddels geboekt zijn. Een open record dat in het
+    venster zonder fout en zonder te boeken regel terugkomt (bijvoorbeeld een refund die
+    een PayPal-betaling bleek), is weer in orde: dat gaat uit de state. Komt het terug als
+    te boeken regel (`te_boeken`, de sleutels van de regels uit `verzamel`), dan blijft
+    het staan tot het geboekt is. Mislukt het schrijven en valt het daarna buiten het
+    venster, dan blijft het zo gemeld. Bij een dry run wordt niets geschreven; zo'n record
+    telt dan alleen niet mee.
     """
     if dry_run:
         return _met_open_uit_state(fouten, state, gezien_in_venster)
+    opgeruimd = state.vergeet_geboekte_open()
+    if opgeruimd:
+        log.debug("Open records die al geboekt zijn, uit de state gehaald: %d", opgeruimd)
     _bewaar_open(fouten, state)
     in_fouten = {s for f in fouten for s in f["sleutels"]}
     weer_in_orde = [i for i, _ in state.open_niet_geboekt()
-                    if i in gezien_in_venster and i not in in_fouten]
+                    if i in gezien_in_venster and i not in in_fouten and i not in te_boeken]
     if weer_in_orde:
         state.vergeet_open(weer_in_orde)
     return _met_open_uit_state(fouten, state, gezien_in_venster)
@@ -358,15 +366,52 @@ def _controleer_intentie(state: State) -> None:
     if not rij:
         return
     referentie, aantal, gestart = rij
-    raise RuntimeError(
+    vast = state.verwerkt_sinds(gestart)
+    kern = (
         f"Een vorige run is afgebroken tijdens het schrijven ({gestart}). Er kan een "
-        f"afschrift met referentie '{referentie}' en {aantal} regels in Moneybird "
-        "staan dat niet is onthouden. Zoek die referentie op in Moneybird. Staat het "
-        "afschrift er, verwijder het dan met --verwijder-afschrift <id> en wis daarna "
-        "de intentie met --wis-intentie; de volgende ronde boekt de regels opnieuw. "
-        "Staat het er niet, wis dan alleen de intentie. Wis de intentie nooit terwijl "
-        "het afschrift blijft staan: dan boekt de volgende ronde die regels dubbel."
+        f"afschrift met referentie '{referentie}' en {_regels(aantal)} in Moneybird "
+        "staan dat niet is onthouden. "
     )
+    if not vast:
+        raise RuntimeError(
+            kern +
+            "Zoek die referentie op in Moneybird. Staat het afschrift er, verwijder het "
+            "dan met --verwijder-afschrift <id> en wis daarna de intentie met "
+            "--wis-intentie; de volgende ronde boekt de regels opnieuw. Staat het er "
+            "niet, wis dan alleen de intentie. Wis de intentie nooit terwijl het "
+            "afschrift blijft staan: dan boekt de volgende ronde die regels dubbel."
+        )
+    # Een state van vóór 0.3.1 kon de regels vastleggen en daarna sterven voordat de
+    # intentie gewist was. Dat afschrift verwijderen kost die regels: de state kent ze al,
+    # dus de volgende ronde boekt ze niet opnieuw.
+    delen = " en ".join(f"{_regels(n)} vast onder afschrift {a}" for a, n in vast)
+    ids = " of ".join(str(a) for a, _ in vast)
+    totaal = sum(n for _, n in vast)
+    if len(vast) == 1:
+        niet_weg = (
+            f"Is dat het afschrift met referentie '{referentie}', verwijder het dan niet: "
+            + ("die regel ligt al vast. " if totaal == 1 else "die regels liggen al vast. ")
+        )
+    else:
+        niet_weg = (
+            f"Draagt een van die afschriften de referentie '{referentie}', verwijder dat "
+            "dan niet: wat eronder staat, ligt al vast. "
+        )
+    raise RuntimeError(
+        f"Sinds het begin van die schrijfactie {'staat' if totaal == 1 else 'staan'} "
+        f"{delen}. " + niet_weg +
+        "Wis alleen de intentie met --wis-intentie. " + kern +
+        f"Zoek die referentie op in Moneybird. Draagt een ander afschrift dan {ids} die "
+        "referentie, verwijder dat dan met --verwijder-afschrift <id> en wis daarna de "
+        "intentie met --wis-intentie; de volgende ronde boekt de regels opnieuw. Staat er "
+        "geen afschrift met die referentie, wis dan alleen de intentie. Wis de intentie "
+        "nooit terwijl zo'n ander afschrift blijft staan: dan boekt de volgende ronde die "
+        "regels dubbel."
+    )
+
+
+def _regels(aantal: int) -> str:
+    return f"{aantal} regel" if aantal == 1 else f"{aantal} regels"
 
 
 def _schrijf(moneybird: MoneybirdClient, config: Config, state: State,
@@ -393,8 +438,8 @@ def _schrijf(moneybird: MoneybirdClient, config: Config, state: State,
             "de ontbrekende regels niet stilzwijgend verdwijnen."
         )
 
-    state.markeer([r["sleutel"] for r in regels], afschrift_id, regels[-1]["date"])
-    state.wis_intentie(referentie)
+    state.markeer_en_wis([r["sleutel"] for r in regels], afschrift_id, regels[-1]["date"],
+                         referentie)
     return afschrift_id
 
 
@@ -409,7 +454,8 @@ def draai(config: Config, dry_run: bool = False) -> dict:
     gezien_in_venster: set = set()
     regels = verzamel(mollie, _grens(config.max_terugkijk_dagen), fouten, state.gezien,
                       gezien_in_venster=gezien_in_venster)
-    fouten = _ruim_open_op(fouten, state, gezien_in_venster, dry_run)
+    fouten = _ruim_open_op(fouten, state, gezien_in_venster, dry_run,
+                           {r["sleutel"] for r in regels})
     niet_te_boeken = _meld(fouten, state.gezien)
     nieuw = [r for r in regels if not state.gezien(r["sleutel"])]
 
@@ -494,7 +540,8 @@ def aansluiten(
     # buiten het venster sluit alleen met --handmatig-geboekt of doordat een ronde hem boekt.
     # Zo'n open record telt ook alleen op de state: een handboeking in Moneybird sluit hem niet.
     venster_fouten = fouten
-    buiten_venster = _ruim_open_op(fouten, state, gezien_in_venster, dry_run)[len(venster_fouten):]
+    buiten_venster = _ruim_open_op(fouten, state, gezien_in_venster, dry_run,
+                                   {r["sleutel"] for r in regels})[len(venster_fouten):]
     niet_te_boeken = _meld(venster_fouten, gezien) + _meld(buiten_venster, state.gezien)
     geboekt, ontbreekt = splits(regels, bestaand)
     wacht: list = []

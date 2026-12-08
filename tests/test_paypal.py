@@ -5,8 +5,14 @@ API. Kenmerken en bedragen zijn verzonnen. De naam en het e-mailadres van
 de donateur staan er bewust niet in: die horen in de administratie, niet in een
 testbestand.
 """
+from types import SimpleNamespace
+
+import pytest
+
+from mollie_moneybird_sync import moneybird_client, sync
 from mollie_moneybird_sync.gebeurtenissen import van_betaling, van_paypal_transactie
 from mollie_moneybird_sync.paypal_client import eindsaldo
+from mollie_moneybird_sync.state import State
 
 DONATIE = {
     "transaction_id": "5XK0518347382997Q",
@@ -111,3 +117,30 @@ def test_paypal_betaling_hoort_niet_op_de_mollie_rekening():
 
     # Een ideal-betaling met verder dezelfde vorm hoort er wel gewoon in.
     assert van_betaling(dict(betaling, method="ideal")) is not None
+
+
+def test_paypal_met_een_leeg_object_schrijft_niets(monkeypatch, tmp_path):
+    """Een leeg object van Moneybird leek een lege rekening: met de hand geboekte regels kwamen dubbel."""
+    monkeypatch.setattr(sync, "PaypalClient", lambda *a: SimpleNamespace(
+        transacties=lambda vanaf: [DONATIE]))
+    afschriften = []
+
+    def verzoek(url, token, methode="GET", payload=None, **k):
+        if "financial_statements" in url:
+            afschriften.append(payload)
+            return {"id": "9", "financial_mutations": [{}, {}]}
+        if "financial_mutations.json" in url and methode == "GET":
+            return {}
+        raise AssertionError(f"onverwacht verzoek: {methode} {url}")
+
+    monkeypatch.setattr(moneybird_client, "verzoek", verzoek)
+    monkeypatch.setenv("MONEYBIRD_PAUZE", "0")
+    config = SimpleNamespace(moneybird_token="mb", administratie_id="1", paypal_rekening_id="3",
+                             paypal_client_id="c", paypal_secret="s",
+                             state_pad=str(tmp_path / "state.db"), max_terugkijk_dagen=14)
+    with pytest.raises(RuntimeError, match="Onverwacht antwoord"):
+        sync.draai_paypal(config)
+    assert afschriften == []
+    state = State(config.state_pad)
+    assert state.aantal() == 0
+    assert state.openstaande_intentie() is None

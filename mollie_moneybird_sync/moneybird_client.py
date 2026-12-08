@@ -65,7 +65,10 @@ class MoneybirdClient:
         De lijstweergave weigert boven de honderd mutaties per verzoek. Zit een
         jaar tegen die grens aan, dan falen we met een melding: een
         stilzwijgend afgekapte lijst zou een verschil verzinnen dat er niet is,
-        of erger, een regel als ontbrekend aanmerken die er al staat.
+        of erger, een regel als ontbrekend aanmerken die er al staat. Om dezelfde
+        reden is alleen een leeg antwoord (`None`) een leeg jaar: een leeg object
+        of een foutobject is een fout, anders boekt de PayPal-ronde de regels die
+        er al staan nog een keer.
         """
         alles: list = []
         for jaar in range(vanaf_jaar, dt.date.today().year + 1):
@@ -73,9 +76,13 @@ class MoneybirdClient:
                 f"financial_mutations.json?filter=financial_account_id:{rekening_id},"
                 f"period:{jaar}0101..{jaar}1231"
             )
-            regels = verzoek(pad, self.token) or []
+            regels = verzoek(pad, self.token)
+            if regels is None:
+                regels = []
             if not isinstance(regels, list):
-                raise RuntimeError(f"Moneybird weigerde de mutaties van {jaar}: {regels}")
+                raise RuntimeError(
+                    f"Onverwacht antwoord van Moneybird op de mutaties van {jaar}: "
+                    f"{type(regels).__name__} {repr(regels)[:200]}")
             if len(regels) >= 100:
                 raise RuntimeError(
                     f"Rekening {rekening_id} heeft in {jaar} honderd of meer mutaties. "
@@ -140,8 +147,9 @@ class MoneybirdClient:
         for i in range(0, len(ids), 100):
             if i:
                 time.sleep(self.pauze)
-            alles.extend(_lijst(verzoek(self._url("financial_mutations/synchronization.json"),
-                                        self.token, "POST", {"ids": ids[i:i + 100]})))
+            brok = ids[i:i + 100]
+            alles.extend(_brok(verzoek(self._url("financial_mutations/synchronization.json"),
+                                       self.token, "POST", {"ids": brok}), brok))
         return alles
 
     def mutatie(self, mutatie_id: str) -> dict:
@@ -211,8 +219,8 @@ class MoneybirdClient:
                 # toe. Bij vijftienduizend mutaties zijn dat honderdvijftig
                 # stappen, en zonder pauze loop je halverwege op een 429.
                 time.sleep(self.pauze)
-            brok = verzoek(pad, self.token, "POST", {"ids": ids[i:i + 100]}) or []
-            alles.extend(brok)
+            gevraagd = ids[i:i + 100]
+            alles.extend(_brok(verzoek(pad, self.token, "POST", {"ids": gevraagd}), gevraagd))
             if nummer % 25 == 0 or nummer == brokken:
                 log.info("  %d van de %d stappen", nummer, brokken)
         return [m for m in alles if str(m.get("financial_account_id")) == str(rekening_id)]
@@ -221,11 +229,39 @@ class MoneybirdClient:
 def _lijst(antwoord) -> list:
     """Het antwoord van de synchronisatie-API, of een fout als het geen lijst is.
 
-    Een foutobject als lijst lezen zou een lege rekening of een vals gat opleveren.
+    Alleen een leeg antwoord (`None`) is een lege lijst. Een leeg object, een lege
+    tekst of een foutobject als lege lijst lezen, laat de rekening leeg lijken: de
+    aansluitcontrole ziet de regels die er al staan dan als ontbrekend en boekt ze
+    dubbel.
     """
-    antwoord = antwoord or []
+    if antwoord is None:
+        return []
     if not isinstance(antwoord, list):
         raise RuntimeError(
             f"Onverwacht antwoord van de synchronisatie-API: {type(antwoord).__name__}"
         )
     return antwoord
+
+
+def _brok(antwoord, gevraagd: list) -> list:
+    """Het antwoord op een POST van de synchronisatie-API, met een mutatie per gevraagd ID.
+
+    Geeft Moneybird er minder terug dan gevraagd, dan ontbreken er mutaties die wel
+    bestaan. Stil doorgaan laat de aansluitcontrole die regels als ontbrekend zien
+    en dubbel boeken, dus ook een te korte lijst is een fout. Hetzelfde geldt voor een
+    lijst van de goede lengte waarin een gevraagd ID ontbreekt, bijvoorbeeld omdat er
+    een mutatie dubbel in staat. `None` is hier een lijst van nul en dus ook te kort.
+    De melding noemt de eerste tien ontbrekende ID's, zodat een blijvend verschil uit
+    het logboek te herleiden is.
+    """
+    lijst = _lijst(antwoord)
+    terug = {str(m.get("id")) for m in lijst if isinstance(m, dict)}
+    weg = [str(i) for i in gevraagd if str(i) not in terug]
+    if weg or len(lijst) != len(gevraagd):
+        melding = f"Moneybird gaf {len(lijst)} van de {len(gevraagd)} gevraagde mutaties terug"
+        if weg:
+            melding += "; ontbreken: " + ", ".join(weg[:10])
+            if len(weg) > 10:
+                melding += f" en nog {len(weg) - 10}"
+        raise RuntimeError(melding)
+    return lijst
