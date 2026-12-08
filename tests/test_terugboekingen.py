@@ -121,6 +121,112 @@ def test_mutaties_in_periode_en_aantal_weigeren_een_antwoord_dat_geen_lijst_is(m
             client.aantal_mutaties("2", "20260101..20261231")
 
 
+@pytest.mark.parametrize("antwoord, verwacht", [
+    (None, []), ([], []), ({}, RuntimeError), ("", RuntimeError), ({"error": "x"}, RuntimeError),
+], ids=["none", "lege-lijst", "leeg-object", "lege-tekst", "foutobject"])
+def test_lijst_leest_alleen_none_als_leeg(antwoord, verwacht):
+    """Een leeg object of een lege tekst is geen lege lijst: dan leek de rekening leeg."""
+    if verwacht is RuntimeError:
+        with pytest.raises(RuntimeError, match="Onverwacht antwoord"):
+            moneybird_client._lijst(antwoord)
+    else:
+        assert moneybird_client._lijst(antwoord) == verwacht
+
+
+@pytest.mark.parametrize("antwoord", [{}, None, [{"id": str(i)} for i in range(99)]],
+                         ids=["leeg-object", "none", "99-van-100"])
+def test_post_van_de_synchronisatie_api_moet_volledig_zijn(monkeypatch, antwoord):
+    """Een POST die minder mutaties teruggeeft dan gevraagd, liet regels als ontbrekend zien."""
+    ids = [{"id": str(i)} for i in range(100)]
+
+    def verzoek(pad, token, methode="GET", *a, **k):
+        assert "synchronization" in pad
+        return ids if methode == "GET" else antwoord
+
+    monkeypatch.setattr(moneybird_client, "verzoek", verzoek)
+    client = moneybird_client.MoneybirdClient("t", "1", pauze=0)
+    for ophalen in (lambda: client.mutaties_in_periode("2", "20260101..20261231"),
+                    lambda: client.mutaties("2")):
+        with pytest.raises(RuntimeError, match="gevraagde mutaties|Onverwacht antwoord") as fout:
+            ophalen()
+        if isinstance(antwoord, list):
+            assert str(fout.value).startswith("Moneybird gaf 99 van de 100 gevraagde mutaties terug")
+            assert "99" in str(fout.value).split("ontbreken:", 1)[1]
+
+
+def test_ontbrekende_ids_staan_in_de_melding_met_een_grens():
+    """Een blijvend verschil moet uit het logboek te herleiden zijn, zonder een eindeloze regel."""
+    gevraagd = [str(i) for i in range(100)]
+    with pytest.raises(RuntimeError) as fout:
+        moneybird_client._brok([{"id": i} for i in gevraagd[:85]], gevraagd)
+    melding = str(fout.value)
+    assert melding.startswith("Moneybird gaf 85 van de 100 gevraagde mutaties terug")
+    assert "ontbreken: 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 en nog 5" in melding
+
+
+def test_een_dubbel_id_in_plaats_van_een_gevraagd_id_is_een_fout():
+    """Even lang maar met een dubbele mutatie: de ontbrekende zou stil wegvallen en dubbel geboekt worden."""
+    gevraagd = [str(i) for i in range(100)]
+    antwoord = [{"id": i} for i in gevraagd]
+    antwoord[37] = {"id": "12"}
+    with pytest.raises(RuntimeError) as fout:
+        moneybird_client._brok(antwoord, gevraagd)
+    melding = str(fout.value)
+    assert melding.startswith("Moneybird gaf 100 van de 100 gevraagde mutaties terug")
+    assert melding.endswith("; ontbreken: 37")
+
+
+def test_ids_als_getal_of_tekst_tellen_gelijk():
+    """Moneybird kan een ID als getal of als tekst geven: dat is geen ontbrekende mutatie."""
+    assert len(moneybird_client._brok([{"id": 1}, {"id": "2"}], ["1", 2])) == 2
+
+
+@pytest.mark.parametrize("antwoord, verwacht", [
+    (None, []), ("", RuntimeError), ({}, RuntimeError),
+], ids=["none", "lege-tekst", "leeg-object"])
+def test_mutaties_klein_leest_alleen_none_als_leeg(monkeypatch, antwoord, verwacht):
+    monkeypatch.setattr(moneybird_client, "verzoek", lambda *a, **k: antwoord)
+    client = moneybird_client.MoneybirdClient("t", "1", pauze=0)
+    jaar = moneybird_client.dt.date.today().year
+    if verwacht is RuntimeError:
+        with pytest.raises(RuntimeError, match=f"Onverwacht antwoord van Moneybird op de mutaties van {jaar}"):
+            client.mutaties_klein("3", jaar)
+    else:
+        assert client.mutaties_klein("3", jaar) == verwacht
+
+
+def test_mutaties_klein_kapt_een_groot_antwoord_af_in_de_melding(monkeypatch):
+    """Een groot foutobject hoort niet in zijn geheel in het logboek."""
+    monkeypatch.setattr(moneybird_client, "verzoek",
+                        lambda *a, **k: {"error": "verzonnen " * 500})
+    client = moneybird_client.MoneybirdClient("t", "1", pauze=0)
+    jaar = moneybird_client.dt.date.today().year
+    with pytest.raises(RuntimeError) as fout:
+        client.mutaties_klein("3", jaar)
+    melding = str(fout.value)
+    assert melding.startswith(f"Onverwacht antwoord van Moneybird op de mutaties van {jaar}: dict ")
+    assert len(melding) < 300
+
+
+def test_mutaties_komen_in_twee_brokken_volledig_terug(monkeypatch):
+    """Het goede pad: 150 mutaties in twee POST's van 100 en 50, allemaal terug."""
+    ids = [str(i) for i in range(150)]
+    posts = []
+
+    def verzoek(pad, token, methode="GET", payload=None, *a, **k):
+        assert "synchronization" in pad
+        if methode == "GET":
+            return [{"id": i} for i in ids]
+        posts.append(len(payload["ids"]))
+        return [{"id": i, "financial_account_id": "2"} for i in payload["ids"]]
+
+    monkeypatch.setattr(moneybird_client, "verzoek", verzoek)
+    client = moneybird_client.MoneybirdClient("t", "1", pauze=0)
+    assert [m["id"] for m in client.mutaties_in_periode("2", "20260101..20261231")] == ids
+    assert [m["id"] for m in client.mutaties("2")] == ids
+    assert posts == [100, 50, 100, 50]
+
+
 def test_aantal_mutaties_telt_alleen_de_ids_van_de_periode(monkeypatch):
     paden = []
 

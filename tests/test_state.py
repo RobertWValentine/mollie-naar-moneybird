@@ -114,3 +114,146 @@ def test_state_van_v020_zonder_nieuwe_tabellen_werkt(tmp_path):
     s = State(str(pad))
     assert s.laatste_ronde("mollie") is None and s.open_niet_geboekt() == []
     s.sluit()
+
+
+def test_markeer_en_wis_is_een_transactie(tmp_path, verbinding_die_niet_wist):
+    """Mislukt het wissen van de intentie, dan liggen de regels ook niet vast."""
+    pad = str(tmp_path / "s.db")
+    state = State(pad)
+    state.zet_intentie("ref", 1)
+    state.db = verbinding_die_niet_wist(state.db,
+                                        sqlite3.OperationalError("database is locked"))
+    with pytest.raises(sqlite3.OperationalError):
+        state.markeer_en_wis(["tr_verzonnenA"], "1", "2026-12-07", "ref")
+    assert state.db.in_transaction is False
+
+    opnieuw = State(pad)
+    assert not opnieuw.gezien("tr_verzonnenA")
+    assert opnieuw.openstaande_intentie()[0] == "ref"
+    opnieuw.sluit()
+    state.sluit()
+
+
+def test_markeer_en_wis_rolt_terug_als_de_commit_mislukt(tmp_path):
+    """Python 3.9 rolt een commit die in `with` mislukt niet terug: dat doet markeer_en_wis zelf."""
+    pad = str(tmp_path / "s.db")
+    state = State(pad)
+    state.zet_intentie("ref", 1)
+    state.sluit()
+    state.db = sqlite3.connect(pad, timeout=0.2)
+    lezer = sqlite3.connect(pad, isolation_level=None)
+    lezer.execute("BEGIN")
+    lezer.execute("SELECT COUNT(*) FROM verwerkt").fetchone()  # SHARED-lock: COMMIT faalt
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            state.markeer_en_wis(["tr_verzonnenA"], "1", "2026-12-07", "ref")
+        assert state.db.in_transaction is False
+    finally:
+        lezer.execute("ROLLBACK")
+        lezer.close()
+    state.sluit()
+
+    opnieuw = State(pad)
+    assert not opnieuw.gezien("tr_verzonnenA")
+    assert opnieuw.openstaande_intentie()[0] == "ref"
+    opnieuw.sluit()
+
+
+def test_markeer_en_wis_legt_vast_en_wist(tmp_path):
+    pad = str(tmp_path / "s.db")
+    state = State(pad)
+    state.zet_intentie("ref", 1)
+    state.markeer_en_wis(["tr_verzonnenA"], "1", "2026-12-07", "ref")
+    state.sluit()
+
+    opnieuw = State(pad)
+    assert opnieuw.gezien("tr_verzonnenA")
+    assert opnieuw.openstaande_intentie() is None
+    opnieuw.sluit()
+
+
+def _melding(state):
+    with pytest.raises(RuntimeError) as e:
+        sync._controleer_intentie(state)
+    return str(e.value)
+
+
+GEWONE_WEG = (
+    "Zoek die referentie op in Moneybird. Staat het afschrift er, verwijder het dan met "
+    "--verwijder-afschrift <id> en wis daarna de intentie met --wis-intentie; de volgende "
+    "ronde boekt de regels opnieuw. Staat het er niet, wis dan alleen de intentie. Wis de "
+    "intentie nooit terwijl het afschrift blijft staan: dan boekt de volgende ronde die "
+    "regels dubbel."
+)
+
+
+def test_melding_noemt_regels_die_al_vastliggen(tmp_path):
+    """Een state van vóór 0.3.1 kan de regels vastleggen en daarna sterven voor het wissen.
+
+    Dan mag het vervolg van de melding het afschrift met die regels niet laten verwijderen:
+    de regels liggen vast, dus de volgende ronde zou ze niet opnieuw boeken.
+    """
+    state = State(str(tmp_path / "s.db"))
+    state.zet_intentie("mollie-2027-01-05-1-abc", 1)
+    state.markeer(["tr_verzonnenB"], "42", "2026-12-07")
+    tekst = _melding(state)
+    assert tekst.startswith(
+        "Sinds het begin van die schrijfactie staat 1 regel vast onder afschrift 42. Is dat "
+        "het afschrift met referentie 'mollie-2027-01-05-1-abc', verwijder het dan niet: die "
+        "regel ligt al vast. Wis alleen de intentie met --wis-intentie. ")
+    assert "en 1 regel in Moneybird" in tekst
+    assert GEWONE_WEG not in tekst
+    assert "Staat het afschrift er, verwijder het" not in tekst
+    assert "Wis de intentie nooit terwijl het afschrift blijft staan" not in tekst
+    assert ("Draagt een ander afschrift dan 42 die referentie, verwijder dat dan met "
+            "--verwijder-afschrift <id>") in tekst
+    assert "Staat er geen afschrift met die referentie, wis dan alleen de intentie." in tekst
+
+
+def test_melding_met_meer_regels_onder_een_afschrift(tmp_path):
+    state = State(str(tmp_path / "s.db"))
+    state.zet_intentie("mollie-2027-01-05-2-abc", 2)
+    state.markeer(["tr_verzonnenH", "tr_verzonnenI"], "42", "2026-12-07")
+    tekst = _melding(state)
+    assert tekst.startswith(
+        "Sinds het begin van die schrijfactie staan 2 regels vast onder afschrift 42. Is dat "
+        "het afschrift met referentie 'mollie-2027-01-05-2-abc', verwijder het dan niet: die "
+        "regels liggen al vast. Wis alleen de intentie met --wis-intentie. ")
+    assert "en 2 regels in Moneybird" in tekst
+    assert "Draagt een ander afschrift dan 42 die referentie" in tekst
+
+
+def test_melding_met_twee_afschriften(tmp_path):
+    state = State(str(tmp_path / "s.db"))
+    state.zet_intentie("mollie-2027-01-05-3-abc", 3)
+    state.markeer(["tr_verzonnenE", "tr_verzonnenF"], "42", "2026-12-07")
+    state.markeer(["tr_verzonnenG"], "43", "2026-12-07")
+    tekst = _melding(state)
+    assert tekst.startswith(
+        "Sinds het begin van die schrijfactie staan 2 regels vast onder afschrift 42 en 1 "
+        "regel vast onder afschrift 43. Draagt een van die afschriften de referentie "
+        "'mollie-2027-01-05-3-abc', verwijder dat dan niet: wat eronder staat, ligt al vast. "
+        "Wis alleen de intentie met --wis-intentie. ")
+    assert "Is dat het afschrift" not in tekst and "verwijder het dan niet" not in tekst
+    assert "en 3 regels in Moneybird" in tekst
+    assert "Draagt een ander afschrift dan 42 of 43 die referentie" in tekst
+
+
+def test_bestond_al_en_handmatig_tellen_niet_als_al_vastliggen(tmp_path):
+    state = State(str(tmp_path / "s.db"))
+    state.zet_intentie("mollie-2027-01-05-1-abc", 1)
+    state.markeer(["tr_verzonnenC"], "bestond-al", "2026-12-07")
+    state.markeer(["chb_verzonnenD"], "handmatig", "2026-12-07")
+    tekst = _melding(state)
+    assert "verwijder het dan niet" not in tekst
+    assert tekst.startswith("Een vorige run is afgebroken tijdens het schrijven")
+    assert tekst.endswith(GEWONE_WEG)
+
+
+def test_vergeet_geboekte_open(tmp_path):
+    s = State(str(tmp_path / "state.db"))
+    s.onthoud_open([("chb_verzonnenA", "A"), ("re_verzonnenB", "B")])
+    s.markeer(["chb_verzonnenA"], "afschrift_verzonnen1")
+    assert s.vergeet_geboekte_open() == 1
+    assert [rij[0] for rij in s.db.execute("SELECT id FROM open_niet_te_boeken")] == ["re_verzonnenB"]
+    s.sluit()

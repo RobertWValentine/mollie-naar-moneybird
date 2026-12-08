@@ -69,6 +69,41 @@ class State:
         )
         self.db.commit()
 
+    def markeer_en_wis(self, ids: list[str], afschrift_id: str, datum: str,
+                       referentie: str) -> None:
+        """Legt de regels vast en wist de intentie in één transactie.
+
+        Los van elkaar kon een run sterven nadat de regels vastlagen en voordat de
+        intentie weg was. Wie dan het advies volgde (afschrift verwijderen, intentie
+        wissen), raakte die regels kwijt: de volgende ronde zag ze als geboekt.
+        """
+        try:
+            with self.db:
+                self._zorg_voor_intentietabel()
+                self.db.executemany(
+                    "INSERT OR IGNORE INTO verwerkt (id, afschrift_id, datum) VALUES (?, ?, ?)",
+                    [(i, afschrift_id, datum) for i in ids],
+                )
+                self.db.execute("DELETE FROM intentie WHERE referentie = ?", (referentie,))
+        except BaseException:
+            # Python 3.9 rolt een commit die in __exit__ mislukt niet terug.
+            if self.db.in_transaction:
+                self.db.rollback()
+            raise
+
+    def verwerkt_sinds(self, moment: str) -> list[tuple[str, int]]:
+        """(afschrift_id, aantal) van de regels die vanaf `moment` zijn vastgelegd.
+
+        Zonder `bestond-al` en `handmatig`: die horen niet bij een afschrift dat een
+        ronde zelf schreef.
+        """
+        return [tuple(rij) for rij in self.db.execute(
+            "SELECT afschrift_id, COUNT(*) FROM verwerkt"
+            " WHERE toegevoegd_op >= ? AND afschrift_id NOT IN ('bestond-al', 'handmatig')"
+            " GROUP BY afschrift_id ORDER BY MIN(rowid)",
+            (moment,),
+        )]
+
     def _zorg_voor_opentabel(self) -> None:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS open_niet_te_boeken ("
@@ -103,6 +138,15 @@ class State:
         self._zorg_voor_opentabel()
         self.db.executemany("DELETE FROM open_niet_te_boeken WHERE id = ?", [(i,) for i in ids])
         self.db.commit()
+
+    def vergeet_geboekte_open(self) -> int:
+        """Haalt de open records weg die inmiddels als verwerkt vastliggen; geeft het aantal."""
+        self._zorg_voor_opentabel()
+        aantal = self.db.execute(
+            "DELETE FROM open_niet_te_boeken WHERE id IN (SELECT id FROM verwerkt)"
+        ).rowcount
+        self.db.commit()
+        return aantal
 
     def _zorg_voor_rondetabel(self) -> None:
         self.db.execute(

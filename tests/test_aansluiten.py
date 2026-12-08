@@ -1,7 +1,11 @@
 import datetime as dt
+from types import SimpleNamespace
 
-from mollie_moneybird_sync import sync
+import pytest
+
+from mollie_moneybird_sync import moneybird_client, sync
 from mollie_moneybird_sync.aansluiten import kenmerken_van, splits
+from mollie_moneybird_sync.state import State
 
 # Mutaties zoals een eerdere koppeling ze in Moneybird zette.
 BESTAAND = [
@@ -170,3 +174,37 @@ def test_wachten_mag_tot_en_met_de_maximale_leeftijd():
     assert sync._wacht_op_ronde([regel], lambda s: False, LAATSTE, grens, 14, 14) == ([regel], [])
     voorbij = grens + dt.timedelta(seconds=1)
     assert sync._wacht_op_ronde([regel], lambda s: False, LAATSTE, voorbij, 14, 14) == ([], [regel])
+
+
+@pytest.mark.parametrize("fout", [{}, ""], ids=["leeg-object", "lege-tekst"])
+def test_schrijvende_aansluiten_met_een_fout_antwoord_schrijft_niets(monkeypatch, tmp_path, fout):
+    """Een fout antwoord van de synchronisatie-API leek een lege rekening: alles werd dubbel geboekt."""
+    vandaag = dt.date.today().isoformat()
+    terugboeking = {"id": "chb_verzonnenAansluit", "amount": {"value": "2.50", "currency": "EUR"},
+                    "createdAt": f"{vandaag}T12:00:00+00:00",
+                    "reason": {"code": "AC06", "description": "verzonnen"},
+                    "paymentId": "tr_verzonnenAansluit"}
+    mollie = SimpleNamespace(betalingen=lambda grens: [], chargebacks=lambda grens: [terugboeking],
+                             refunds=lambda grens: [], afrekeningen=lambda: [])
+    monkeypatch.setattr(sync, "MollieClient", lambda token: mollie)
+    monkeypatch.setenv("MONEYBIRD_PAUZE", "0")
+    afschriften = []
+
+    def verzoek(url, token, methode="GET", payload=None, **k):
+        if "financial_statements" in url:
+            afschriften.append(payload)
+            return {"id": "9", "financial_mutations": [{}]}
+        if "synchronization" in url:
+            return [{"id": "1"}] if methode == "GET" else fout
+        raise AssertionError(f"onverwacht verzoek: {methode} {url}")
+
+    monkeypatch.setattr(moneybird_client, "verzoek", verzoek)
+    config = SimpleNamespace(mollie_token="m", moneybird_token="mb", administratie_id="1",
+                             rekening_id="2", state_pad=str(tmp_path / "state.db"),
+                             max_terugkijk_dagen=14)
+    with pytest.raises(RuntimeError, match="Onverwacht antwoord"):
+        sync.aansluiten(config, dagen=3)
+    assert afschriften == []
+    state = State(config.state_pad)
+    assert state.aantal() == 0
+    assert state.openstaande_intentie() is None

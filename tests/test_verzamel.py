@@ -127,6 +127,9 @@ class NepState:
     def vergeet_open(self, ids):
         pass
 
+    def vergeet_geboekte_open(self):
+        return 0
+
     def laatste_ronde(self, naam):
         return None
 
@@ -765,3 +768,189 @@ def test_state_van_020_werkt_zonder_migratie(monkeypatch, tmp_path, capsys):
     assert _gezien_in(config.state_pad, "chb_verzonnenUSD")
     assert _open_in(config.state_pad) == []
     assert _laatste_ronde(config.state_pad) is not None
+
+
+BETALING = {
+    "id": "tr_verzonnenEen",
+    "status": "paid",
+    "method": "ideal",
+    "amount": {"value": "8.00", "currency": "EUR"},
+    "description": "Bestelling",
+    "createdAt": "2027-01-05T09:00:00+00:00",
+    "paidAt": "2027-01-05T09:01:00+00:00",
+}
+
+
+class MollieMetEenBetaling(NepMollie):
+    def betalingen(self, grens):
+        return [BETALING]
+
+    def chargebacks(self, grens):
+        return []
+
+    def refunds(self, grens):
+        return []
+
+
+class AfschriftenMoneybird:
+    """Onthoudt de afschriften die een ronde maakt, zoals Moneybird."""
+
+    def __init__(self):
+        self.afschriften = {}
+
+    def maak_afschrift(self, rekening_id, referentie, mutaties):
+        afschrift_id = f"afschrift_verzonnen{len(self.afschriften) + 1}"
+        self.afschriften[afschrift_id] = list(mutaties)
+        return {"id": afschrift_id, "financial_mutations": [{"id": "m"} for _ in mutaties]}
+
+
+def test_crash_tussen_markeer_en_wis_boekt_na_het_advies_opnieuw(monkeypatch, tmp_path,
+                                                                 verbinding_die_niet_wist):
+    """Sterft een ronde na het vastleggen van de regels, dan raakt het advies geen regel kwijt.
+
+    Het advies bij een open intentie is: verwijder het afschrift en wis de intentie. Lagen
+    de regels dan al vast, dan boekte de volgende ronde ze niet opnieuw.
+    """
+    moneybird = AfschriftenMoneybird()
+    monkeypatch.setattr(sync, "MollieClient", lambda token: MollieMetEenBetaling())
+    monkeypatch.setattr(sync, "MoneybirdClient", lambda *a: moneybird)
+    config = SimpleNamespace(mollie_token="m", moneybird_token="mb", administratie_id="1",
+                             rekening_id="2", state_pad=str(tmp_path / "state.db"),
+                             max_terugkijk_dagen=14)
+    echte_init = State.__init__
+    sterft = {"aan": True}
+
+    def init(self, pad):
+        echte_init(self, pad)
+        if sterft["aan"]:
+            self.db = verbinding_die_niet_wist(self.db, SystemExit(1))
+
+    monkeypatch.setattr(State, "__init__", init)
+    with pytest.raises(SystemExit):
+        sync.draai(config)
+    assert len(moneybird.afschriften) == 1
+
+    sterft["aan"] = False
+    with pytest.raises(RuntimeError, match="afgebroken tijdens het schrijven"):
+        sync.draai(config)
+
+    moneybird.afschriften.clear()  # het advies: afschrift verwijderen, dan de intentie wissen
+    state = State(config.state_pad)
+    state.wis_intentie(state.openstaande_intentie()[0])
+    state.sluit()
+
+    assert sync.draai(config)["regels"] == 1
+    assert [len(m) for m in moneybird.afschriften.values()] == [1]
+    assert sync.draai(config)["regels"] == 0
+    assert len(moneybird.afschriften) == 1
+
+
+REFUND_TERUG = {
+    "id": "re_verzonnenTerug",
+    "status": "refunded",
+    "amount": {"value": "7.50", "currency": "EUR"},
+    "settlementAmount": {"value": "-7.50", "currency": "EUR"},
+    "description": "Terugbetaling",
+    "createdAt": "2027-01-05T10:00:00+00:00",
+    "paymentId": "tr_verzonnenTerug",
+}
+
+
+class MollieMetTerug(NepMollie):
+    """Geeft het eerst open record nu als te boeken refund, tot het buiten het venster valt."""
+
+    def __init__(self):
+        super().__init__()
+        self.in_venster = True
+
+    def chargebacks(self, grens):
+        return []
+
+    def refunds(self, grens):
+        return [REFUND_TERUG] if self.in_venster else []
+
+
+class MislukteMoneybird(AfschriftenMoneybird):
+    """Het schrijven van het afschrift mislukt met een serverfout."""
+
+    def mutaties_in_periode(self, rekening_id, periode):
+        return []
+
+    def maak_afschrift(self, rekening_id, referentie, mutaties):
+        raise HttpFout(500, "")
+
+
+def _open_terug(monkeypatch, tmp_path, moneybird):
+    """Een state met `re_verzonnenTerug` als open record en een ronde met de echte _schrijf."""
+    mollie = MollieMetTerug()
+    monkeypatch.setattr(sync, "MollieClient", lambda token: mollie)
+    monkeypatch.setattr(sync, "MoneybirdClient", lambda *a: moneybird)
+    config = SimpleNamespace(mollie_token="m", moneybird_token="mb", administratie_id="1",
+                             rekening_id="2", state_pad=str(tmp_path / "state.db"),
+                             max_terugkijk_dagen=14)
+    state = State(config.state_pad)
+    state.onthoud_open([("re_verzonnenTerug", "re_verzonnenTerug zonder betaalmethode")])
+    state.sluit()
+    return config, mollie
+
+
+def _open_rijen(pad):
+    """De rauwe tabel: open_niet_geboekt laat al verwerkte sleutels weg."""
+    db = sqlite3.connect(pad)
+    try:
+        return [rij[0] for rij in db.execute("SELECT id FROM open_niet_te_boeken")]
+    finally:
+        db.close()
+
+
+def _volg_het_advies_zonder_afschrift(pad):
+    """Er staat geen afschrift in Moneybird: alleen de intentie wissen."""
+    state = State(pad)
+    state.wis_intentie(state.openstaande_intentie()[0])
+    state.sluit()
+
+
+def test_open_record_blijft_als_de_schrijfactie_mislukt(monkeypatch, tmp_path):
+    """Gaat het open record vóór het schrijven uit de state en mislukt het schrijven op de
+    laatste dag in het venster, dan verdwijnt het zonder melding."""
+    config, mollie = _open_terug(monkeypatch, tmp_path, MislukteMoneybird())
+    with pytest.raises(HttpFout):
+        sync.draai(config)
+    _volg_het_advies_zonder_afschrift(config.state_pad)
+    mollie.in_venster = False
+    assert sync.draai(config)["niet_te_boeken"] == 1
+    assert _open_rijen(config.state_pad) == ["re_verzonnenTerug"]
+
+
+def test_open_record_blijft_als_de_schrijfactie_van_aansluiten_mislukt(monkeypatch, tmp_path):
+    config, mollie = _open_terug(monkeypatch, tmp_path, MislukteMoneybird())
+    with pytest.raises(HttpFout):
+        sync.aansluiten(config, dagen=3, forceer_leeg=True)
+    _volg_het_advies_zonder_afschrift(config.state_pad)
+    mollie.in_venster = False
+    assert sync.draai(config)["niet_te_boeken"] == 1
+    assert _open_rijen(config.state_pad) == ["re_verzonnenTerug"]
+
+
+def test_handmatig_geboekt_accepteert_een_weer_te_boeken_record_na_een_mislukte_schrijfactie(
+        monkeypatch, tmp_path):
+    """Wie het record met de hand boekte terwijl de import het niet kon schrijven, moet het
+    nog kunnen vastleggen; anders boekt de volgende ronde het nog een keer."""
+    config, mollie = _open_terug(monkeypatch, tmp_path, MislukteMoneybird())
+    with pytest.raises(HttpFout):
+        sync.draai(config)
+    assert "re_verzonnenTerug" in sync.open_niet_te_boeken(config)
+    _volg_het_advies_zonder_afschrift(config.state_pad)
+    assert "re_verzonnenTerug" in sync.open_niet_te_boeken(config)
+
+
+def test_open_record_gaat_pas_na_de_boeking_uit_de_tabel(monkeypatch, tmp_path, caplog):
+    config, mollie = _open_terug(monkeypatch, tmp_path, AfschriftenMoneybird())
+    assert sync.draai(config)["regels"] == 1
+    assert _open_rijen(config.state_pad) == ["re_verzonnenTerug"]
+    assert _gezien_in(config.state_pad, "re_verzonnenTerug")
+    mollie.in_venster = False
+    with caplog.at_level(logging.DEBUG, logger=sync.log.name):
+        assert sync.draai(config)["niet_te_boeken"] == 0
+    assert _open_rijen(config.state_pad) == []
+    assert "Open records die al geboekt zijn, uit de state gehaald: 1" in caplog.text
